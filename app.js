@@ -1,50 +1,48 @@
 /* ============================================================
-   Mesh BLE Messenger — v3
-   Flow: Connect -> handshake (want_config) -> load channels
-         -> build JSON -> send -> wait for mesh ACK
-   v3 changes:
-   - Honest delivery status: "no relay heard" is a warning, not a failure
-   - Plain-text test send (compare 1:1 with the Android app)
-   - Optional raw-byte logging + radio TX checks
+   Mesh BLE Messenger — final version
+   - Bluetooth: browser -> T1000-E -> LoRa -> SENG3240
+   - MQTT (optional checkbox): browser -> wss:// bridge -> broker
+   When both are on, one Send goes out both ways with the SAME
+   packet id and node id, so receivers can de-duplicate it.
    ============================================================ */
 'use strict';
 
-// ---- Meshtastic BLE service + characteristics ----
+/* ---------------- Constants ---------------- */
 const UUID = {
   service:   '6ba1b218-15a8-461f-9fa8-5dcae273eafd',
   toRadio:   'f75c76d2-129e-4dad-a1dd-7866124401e7', // write
   fromRadio: '2c55e69e-4993-11ed-b878-0242ac120002', // read
   fromNum:   'ed9da18c-a800-4f66-a670-aa7547e34453', // notify
 };
-
 const MAX_PAYLOAD_BYTES = 237;
 const BROADCAST = 0xffffffff;
 const PORT = { TEXT: 1, ROUTING: 5, ADMIN: 6 };
 const ACK_TIMEOUT_MS = 60000;
-
-// Routing.Error codes -> [kind, label]
-// For BROADCASTS, MAX_RETRANSMIT only means "my radio never heard anyone
-// rebroadcast it". Nearby radios can still have received it.
 const ROUTING_ERRORS = {
   1: 'NO_ROUTE', 2: 'GOT_NAK', 3: 'TIMEOUT', 4: 'NO_INTERFACE (radio not transmitting)',
   5: 'MAX_RETRANSMIT', 6: 'NO_CHANNEL (channel slot not found on radio)', 7: 'TOO_LARGE',
   8: 'NO_RESPONSE', 9: 'DUTY_CYCLE_LIMIT', 32: 'BAD_REQUEST', 33: 'NOT_AUTHORIZED',
 };
+// Meshtastic default key (PSK "AQ==" expands to this)
+const DEFAULT_KEY = [0xd4, 0xf1, 0xbb, 0x3a, 0x20, 0x29, 0x07, 0x59,
+                     0xf0, 0xbc, 0xff, 0xab, 0xcf, 0x4e, 0x69, 0x01];
 
-// ---- App state ----
+/* ---------------- State ---------------- */
 const state = {
+  // Bluetooth
   device: null, toRadio: null, fromRadio: null, fromNum: null,
-  ready: false, configId: 0, myNodeNum: null, hopLimit: 3,
-  channels: new Map(),   // index -> {index, name, role}
-  nodes: new Map(),      // nodeNum -> {long, short}
-  activeChannel: null,
-  pending: new Map(),    // packetId -> {kind, entry, timer}
-  messages: [],
-  pollTimer: null, draining: false,
+  ready: false, configId: 0, myNodeNum: null,
+  channels: new Map(), nodes: new Map(), activeChannel: null,
+  pending: new Map(), pollTimer: null, draining: false,
+  // MQTT
+  mqtt: { client: null, connected: false, cryptoKey: null, channelName: '',
+          channelHash: 0, nodeNum: 0, topicBase: '' },
+  // Shared
+  messages: [], seenIds: new Set(), myIds: new Set(),
 };
 
 /* ============================================================
-   MINIMAL PROTOBUF WRITER / READER
+   PROTOBUF WRITER / READER
    ============================================================ */
 class PbWriter {
   constructor() { this.b = []; }
@@ -54,51 +52,43 @@ class PbWriter {
     this.b.push(n);
     return this;
   }
-  tag(field, wireType) { return this.varint(field * 8 + wireType); }
-  uint(field, v)  { return this.tag(field, 0).varint(v); }
-  bool(field, v)  { return v ? this.uint(field, 1) : this; }
-  fixed32(field, v) {
-    this.tag(field, 5); v = v >>> 0;
+  tag(f, wt)    { return this.varint(f * 8 + wt); }
+  uint(f, v)    { return this.tag(f, 0).varint(v); }
+  bool(f, v)    { return v ? this.uint(f, 1) : this; }
+  fixed32(f, v) {
+    this.tag(f, 5); v = v >>> 0;
     this.b.push(v & 255, (v >>> 8) & 255, (v >>> 16) & 255, (v >>> 24) & 255);
     return this;
   }
-  bytes(field, arr) {
-    this.tag(field, 2).varint(arr.length);
-    for (const x of arr) this.b.push(x);
-    return this;
-  }
-  string(field, s) { return this.bytes(field, new TextEncoder().encode(s)); }
-  msg(field, w)    { return this.bytes(field, w.b); }
-  done()           { return new Uint8Array(this.b); }
+  bytes(f, arr) { this.tag(f, 2).varint(arr.length); for (const x of arr) this.b.push(x); return this; }
+  string(f, s)  { return this.bytes(f, new TextEncoder().encode(s)); }
+  msg(f, w)     { return this.bytes(f, w.b); }
+  done()        { return new Uint8Array(this.b); }
 }
 
-// Decodes any protobuf message into { fieldNumber: [values...] }
 function pbDecode(buf) {
   const out = {};
   let i = 0;
-  const readVarint = () => {
-    let r = 0, m = 1, b;
-    do { b = buf[i++]; r += (b & 0x7f) * m; m *= 128; } while (b & 0x80);
-    return r;
-  };
+  const rv = () => { let r = 0, m = 1, b; do { b = buf[i++]; r += (b & 0x7f) * m; m *= 128; } while (b & 0x80); return r; };
   while (i < buf.length) {
-    const key = readVarint();
-    const field = Math.floor(key / 8), wt = key & 7;
+    const key = rv(), f = Math.floor(key / 8), wt = key & 7;
     let v;
-    if (wt === 0) v = readVarint();
+    if (wt === 0) v = rv();
     else if (wt === 1) { v = buf.slice(i, i + 8); i += 8; }
-    else if (wt === 2) { const len = readVarint(); v = buf.slice(i, i + len); i += len; }
+    else if (wt === 2) { const len = rv(); v = buf.slice(i, i + len); i += len; }
     else if (wt === 5) { v = (buf[i] | (buf[i + 1] << 8) | (buf[i + 2] << 16) | (buf[i + 3] << 24)) >>> 0; i += 4; }
     else throw new Error(`Unsupported wire type ${wt}`);
-    (out[field] ||= []).push(v);
+    if (i > buf.length) throw new Error('Truncated protobuf');
+    (out[f] ||= []).push(v);
   }
   return out;
 }
 const first = (m, f) => (m && m[f] ? m[f][0] : undefined);
 const sub = (m, f) => (m && m[f] ? pbDecode(m[f][0]) : {});
-const text = (bytes) => (bytes ? new TextDecoder().decode(bytes) : '');
+const text = (b) => (b ? new TextDecoder().decode(b) : '');
 const randId = () => (crypto.getRandomValues(new Uint32Array(1))[0] || 1);
 const toHex = (u8) => Array.from(u8, (b) => b.toString(16).padStart(2, '0')).join(' ');
+const hexId = (n) => '!' + (n >>> 0).toString(16).padStart(8, '0');
 
 /* ============================================================
    UI HELPERS
@@ -106,36 +96,50 @@ const toHex = (u8) => Array.from(u8, (b) => b.toString(16).padStart(2, '0')).joi
 const $ = (id) => document.getElementById(id);
 
 function log(msg) {
-  const time = new Date().toLocaleTimeString();
-  $('log').textContent = `[${time}] ${msg}\n` + $('log').textContent;
+  $('log').textContent = `[${new Date().toLocaleTimeString()}] ${msg}\n` + $('log').textContent;
 }
 
-const hexId = (num) => '!' + (num >>> 0).toString(16).padStart(8, '0');
 function nodeLabel(num) {
   const n = state.nodes.get(num);
   return n?.long ? `${n.long} (${hexId(num)})` : hexId(num);
 }
 
-function setStatus(mode) {
-  const badge = $('statusBadge');
-  const labels = { off: 'Disconnected', connecting: 'Connecting…', ready: 'Ready' };
-  const classes = { off: 'disconnected', connecting: 'connecting', ready: 'connected' };
-  badge.textContent = labels[mode];
-  badge.className = `badge ${classes[mode]}`;
+function setRadioStatus(mode) {
+  const map = { off: ['Radio: off', 'disconnected'], connecting: ['Radio: connecting…', 'connecting'], ready: ['Radio: ready', 'connected'] };
+  $('statusBadge').textContent = map[mode][0];
+  $('statusBadge').className = `badge ${map[mode][1]}`;
   $('connectBtn').disabled = mode !== 'off';
   $('disconnectBtn').disabled = mode === 'off';
   $('addChannelBtn').disabled = mode !== 'ready';
-  updateSendButton();
+  updateSendUi();
 }
 
-function updateSendButton() {
-  const can = state.ready && state.activeChannel;
+function setMqttStatus(mode) {
+  const map = { off: ['MQTT: off', 'off'], connecting: ['MQTT: connecting…', 'connecting'],
+                ready: ['MQTT: connected', 'connected'], error: ['MQTT: error', 'error'] };
+  $('mqttBadge').textContent = map[mode][0];
+  $('mqttBadge').className = `badge ${map[mode][1]}${$('mqttEnable').checked ? '' : ' hidden'}`;
+  const busy = mode === 'connecting' || mode === 'ready';
+  $('mqttConnectBtn').disabled = busy;
+  $('mqttDisconnectBtn').disabled = !busy;
+  updateSendUi();
+}
+
+const radioCanSend = () => !!(state.ready && state.activeChannel);
+const mqttCanSend = () => $('mqttEnable').checked && state.mqtt.connected;
+
+function updateSendUi() {
+  const targets = [];
+  if (radioCanSend()) targets.push(`radio (${state.activeChannel.name})`);
+  if (mqttCanSend()) targets.push(`MQTT (${state.mqtt.channelName})`);
+  $('sendTargets').textContent = targets.join(' + ') || 'nothing connected';
+  const can = targets.length > 0;
   $('sendBtn').disabled = !can;
   $('plainBtn').disabled = !can;
 }
 
 /* ============================================================
-   GATT QUEUE — Web Bluetooth only allows one operation at a time
+   BLUETOOTH: GATT queue + read loop
    ============================================================ */
 let gattQueue = Promise.resolve();
 function gatt(op) {
@@ -150,7 +154,6 @@ function writeToRadio(bytes) {
   return gatt(() => (c.writeValueWithResponse ? c.writeValueWithResponse(bytes) : c.writeValue(bytes)));
 }
 
-// Read FromRadio until the device says it has nothing left
 async function drain() {
   if (state.draining || !state.fromRadio) return;
   state.draining = true;
@@ -168,7 +171,7 @@ async function drain() {
 }
 
 /* ============================================================
-   STEP 1: CONNECT + HANDSHAKE
+   BLUETOOTH: CONNECT + HANDSHAKE
    ============================================================ */
 async function connect() {
   if (!navigator.bluetooth) return log('Web Bluetooth is not supported in this browser.');
@@ -177,7 +180,7 @@ async function connect() {
     state.device = await navigator.bluetooth.requestDevice({ filters: [{ services: [UUID.service] }] });
     state.device.addEventListener('gattserverdisconnected', onDisconnected);
     $('deviceName').textContent = state.device.name || '(unnamed)';
-    setStatus('connecting');
+    setRadioStatus('connecting');
 
     log(`Connecting to ${state.device.name}...`);
     const server = await state.device.gatt.connect();
@@ -222,11 +225,11 @@ function onDisconnected() {
   for (const p of state.pending.values()) clearTimeout(p.timer);
   state.pending.clear();
   log('Device disconnected.');
-  setStatus('off');
+  setRadioStatus('off');
 }
 
 /* ============================================================
-   INCOMING DATA (FromRadio)
+   BLUETOOTH: INCOMING DATA
    ============================================================ */
 function handleFromRadio(buf) {
   let m;
@@ -236,6 +239,7 @@ function handleFromRadio(buf) {
   if (m[3]) {                                              // my_info
     state.myNodeNum = first(sub(m, 3), 1);
     $('myNode').textContent = nodeLabel(state.myNodeNum);
+    refreshMqttNode();
   }
   if (m[4]) {                                              // node_info
     const ni = sub(m, 4);
@@ -253,18 +257,16 @@ function handleFromRadio(buf) {
     state.ready = true;
     const list = [...state.channels.values()].map((c) => `${c.index}:${c.name}`).join(', ');
     log(`Device ready. Channels on radio -> ${list || 'none'}`);
-    setStatus('ready');
+    setRadioStatus('ready');
   }
 }
 
 function handleConfig(cfg) {
   if (!cfg[6]) return;                       // Config.lora
   const lora = sub(cfg, 6);
-  const hop = first(lora, 8);                // hop_limit
-  if (hop) state.hopLimit = hop;
   const region = first(lora, 7) ?? 0;        // region (0 = UNSET, 1 = US)
   const txEnabled = first(lora, 9) ?? 0;     // tx_enabled
-  log(`LoRa: region=${region === 1 ? 'US' : region}, hop_limit=${state.hopLimit}, tx_enabled=${txEnabled ? 'yes' : 'NO'}`);
+  log(`LoRa: region=${region === 1 ? 'US' : region}, tx_enabled=${txEnabled ? 'yes' : 'NO'}`);
   if (region === 0) log('⚠️ LoRa region is UNSET. Set it to US in the Meshtastic app.');
   if (!txEnabled) log('⚠️ Transmit is DISABLED on this radio. Enable it in LoRa settings.');
 }
@@ -283,6 +285,7 @@ function handleChannel(ch) {
 
 function handlePacket(mp) {
   const from = first(mp, 1);
+  const id = first(mp, 6);
   const channel = first(mp, 3) ?? 0;
   if (!mp[4]) return; // still encrypted = not for a channel we have
   const data = sub(mp, 4);
@@ -290,7 +293,10 @@ function handlePacket(mp) {
   const payload = first(data, 2) || new Uint8Array();
 
   if (port === PORT.TEXT) {
-    addMessage({ dir: 'in', channel, from, body: text(payload) });
+    if (id && state.seenIds.has(id)) return; // already shown (e.g. arrived via MQTT first)
+    if (id) state.seenIds.add(id);
+    const chName = state.channels.get(channel)?.name ?? `index ${channel}`;
+    addMessage({ dir: 'in', who: nodeLabel(from), via: `radio · ${chName}`, body: text(payload) });
   } else if (port === PORT.ROUTING) {
     handleRouting(from, first(data, 6), pbDecode(payload)); // Data.request_id
   }
@@ -301,36 +307,27 @@ function handleRouting(from, requestId, routing) {
   if (!p) return;
   clearTimeout(p.timer);
   state.pending.delete(requestId);
-  const err = first(routing, 3) ?? 0; // Routing.error_reason
+  const err = first(routing, 3) ?? 0;
 
   if (p.kind === 'admin') {
-    if (err === 0) {
-      log('✅ Channel saved to device. Reloading channels...');
-      setTimeout(startConfig, 1000);
-    } else {
-      log(`❌ Device rejected channel change: ${ROUTING_ERRORS[err] || err}`);
-    }
+    if (err === 0) { log('✅ Channel saved to device. Reloading channels...'); setTimeout(startConfig, 1000); }
+    else log(`❌ Device rejected channel change: ${ROUTING_ERRORS[err] || err}`);
     return;
   }
 
-  // ---- Text message delivery status ----
   if (err === 0) {
-    if (from === 0 || from === state.myNodeNum) {
-      updateMessage(p.entry, 'ok', '✅ Transmitted, and another radio rebroadcast it');
-    } else {
-      updateMessage(p.entry, 'ok', `✅ ACK from ${nodeLabel(from)}`);
-    }
+    setLine(p.entry, 'radio', 'ok', (from === 0 || from === state.myNodeNum)
+      ? '✅ Radio: transmitted, and another radio rebroadcast it'
+      : `✅ Radio: ACK from ${nodeLabel(from)}`);
   } else if (err === 5) {
-    // Broadcast + no relay heard. The radio DID transmit it.
-    updateMessage(p.entry, 'warn',
-      '⚠️ Transmitted. No relay heard, so delivery is unconfirmed. Ask a classmate if it arrived.');
+    setLine(p.entry, 'radio', 'warn', '⚠️ Radio: transmitted, no relay heard (delivery unconfirmed)');
   } else {
-    updateMessage(p.entry, 'err', `❌ Radio error: ${ROUTING_ERRORS[err] || 'code ' + err}`);
+    setLine(p.entry, 'radio', 'err', `❌ Radio error: ${ROUTING_ERRORS[err] || 'code ' + err}`);
   }
 }
 
 /* ============================================================
-   STEP 2: CHANNELS
+   CHANNELS
    ============================================================ */
 function renderChannels() {
   const list = $('channelList');
@@ -346,7 +343,7 @@ function renderChannels() {
   }
   $('activeChannel').textContent = state.activeChannel
     ? `${state.activeChannel.name} (index ${state.activeChannel.index})` : 'none';
-  updateSendButton();
+  updateSendUi();
 }
 
 async function addChannelToDevice() {
@@ -362,9 +359,9 @@ async function addChannelToDevice() {
   if (state.channels.has(index) &&
       !confirm(`Slot ${index} already holds "${state.channels.get(index).name}". Overwrite it?`)) return;
 
-  const settings = new PbWriter().bytes(2, psk).string(3, name);             // ChannelSettings
-  const channel = new PbWriter().uint(1, index).msg(2, settings).uint(3, 2);   // Channel, SECONDARY
-  const admin = new PbWriter().msg(33, channel);                              // AdminMessage.set_channel
+  const settings = new PbWriter().bytes(2, psk).string(3, name);
+  const channel = new PbWriter().uint(1, index).msg(2, settings).uint(3, 2);
+  const admin = new PbWriter().msg(33, channel);                             // AdminMessage.set_channel
   const data = new PbWriter().uint(1, PORT.ADMIN).bytes(2, admin.done()).bool(3, true);
   const id = randId();
   const packet = new PbWriter().fixed32(2, state.myNodeNum).msg(4, data).fixed32(6, id).bool(10, true);
@@ -382,65 +379,246 @@ async function addChannelToDevice() {
 }
 
 /* ============================================================
-   STEP 3: FORMAT + SEND
+   MQTT (OPTIONAL)
+   Spec: ServiceEnvelope{ packet: MeshPacket{ from, to, channel=hash,
+         encrypted=AES-CTR(Data), id }, channel_id, gateway_id }
+   Nonce = packet_id (8 bytes LE) + from (4 bytes LE) + 4 zero bytes
    ============================================================ */
+const MQTT_FIELDS = ['brokerUrl', 'mqttUser', 'mqttPass', 'rootTopic', 'mqttChannel', 'mqttPsk'];
+
+function expandPsk(b64) {
+  let raw;
+  try { raw = Uint8Array.from(atob(b64.trim()), (c) => c.charCodeAt(0)); }
+  catch { throw new Error('PSK is not valid Base64'); }
+  if (raw.length === 1) {
+    if (raw[0] === 0) throw new Error('PSK 0 means no encryption; not supported');
+    const k = Uint8Array.from(DEFAULT_KEY);
+    k[15] = (k[15] + raw[0] - 1) & 0xff;
+    return k;
+  }
+  if (raw.length !== 16 && raw.length !== 32) throw new Error(`PSK must be 16 or 32 bytes (got ${raw.length})`);
+  return raw;
+}
+
+function channelHash(name, key) {
+  let h = 0;
+  for (const b of new TextEncoder().encode(name)) h ^= b;
+  for (const b of key) h ^= b;
+  return h & 0xff;
+}
+
+async function aesCtr(data, packetId, fromNum) {
+  const iv = new Uint8Array(16);
+  const dv = new DataView(iv.buffer);
+  dv.setUint32(0, packetId >>> 0, true);
+  dv.setUint32(8, fromNum >>> 0, true);
+  const out = await crypto.subtle.encrypt({ name: 'AES-CTR', counter: iv, length: 64 }, state.mqtt.cryptoKey, data);
+  return new Uint8Array(out); // CTR: encrypt == decrypt
+}
+
+// Use the radio's node number when we have it (so LoRa + MQTT copies match)
+function refreshMqttNode() {
+  const m = state.mqtt;
+  if (state.myNodeNum) m.nodeNum = state.myNodeNum >>> 0;
+  else if (!m.nodeNum) {
+    m.nodeNum = Number(localStorage.getItem('mqttNodeNum')) || ((randId() | 0x80000000) >>> 0);
+    localStorage.setItem('mqttNodeNum', m.nodeNum);
+  }
+  $('mqttNode').textContent = hexId(m.nodeNum);
+}
+
+function saveMqttSettings() {
+  if (!$('mqttRemember').checked) return;
+  for (const id of MQTT_FIELDS) localStorage.setItem(`mqtt_${id}`, $(id).value);
+}
+function loadMqttSettings() {
+  for (const id of MQTT_FIELDS) {
+    const v = localStorage.getItem(`mqtt_${id}`);
+    if (v !== null) $(id).value = v;
+  }
+  $('mqttEnable').checked = localStorage.getItem('mqtt_enabled') === '1';
+  toggleMqttUi();
+}
+
+function toggleMqttUi() {
+  const on = $('mqttEnable').checked;
+  localStorage.setItem('mqtt_enabled', on ? '1' : '0');
+  $('mqttSettings').classList.toggle('hidden', !on);
+  $('mqttBadge').classList.toggle('hidden', !on);
+  if (!on && state.mqtt.client) mqttDisconnect();
+  updateSendUi();
+}
+
+async function mqttConnect() {
+  if (typeof mqtt === 'undefined') return log('MQTT library failed to load. Check your internet connection.');
+  const url = $('brokerUrl').value.trim();
+  if (!/^wss:\/\//.test(url) && location.protocol === 'https:') return log('On an https:// page the bridge URL must start with wss://');
+  const m = state.mqtt;
+  try {
+    m.channelName = $('mqttChannel').value.trim();
+    if (!m.channelName) return log('Enter the MQTT channel name.');
+    const key = expandPsk($('mqttPsk').value);
+    m.cryptoKey = await crypto.subtle.importKey('raw', key, 'AES-CTR', false, ['encrypt']);
+    m.channelHash = channelHash(m.channelName, key);
+  } catch (err) { return log(`MQTT: ${err.message}`); }
+
+  m.topicBase = `${$('rootTopic').value.trim().replace(/\/+$/, '')}/2/e/${m.channelName}`;
+  refreshMqttNode();
+  saveMqttSettings();
+  setMqttStatus('connecting');
+  log(`MQTT: connecting to ${url} as ${hexId(m.nodeNum)}...`);
+
+  m.client = mqtt.connect(url, {
+    username: $('mqttUser').value, password: $('mqttPass').value,
+    clientId: `meshweb_${Math.random().toString(16).slice(2, 10)}`,
+    protocolVersion: 4, reconnectPeriod: 5000, connectTimeout: 10000,
+  });
+
+  m.client.on('connect', () => {
+    m.connected = true;
+    setMqttStatus('ready');
+    const topic = `${m.topicBase}/#`;
+    m.client.subscribe(topic, (err) => log(err ? `MQTT subscribe failed: ${err.message}` : `MQTT: subscribed to ${topic}`));
+  });
+  m.client.on('message', (topic, payload) => onMqttMessage(new Uint8Array(payload)));
+  m.client.on('error', (err) => { log(`MQTT error: ${err.message}`); setMqttStatus('error'); });
+  m.client.on('offline', () => { if (m.connected) log('MQTT: connection lost, retrying...'); m.connected = false; setMqttStatus('connecting'); });
+  m.client.on('close', () => { m.connected = false; updateSendUi(); });
+}
+
+function mqttDisconnect() {
+  const m = state.mqtt;
+  m.client?.end(true);
+  m.client = null;
+  m.connected = false;
+  log('MQTT: disconnected.');
+  setMqttStatus('off');
+}
+
+async function onMqttMessage(buf) {
+  const m = state.mqtt;
+  let env, mp;
+  try { env = pbDecode(buf); mp = pbDecode(first(env, 1) || new Uint8Array()); }
+  catch { return; } // not a Meshtastic envelope
+
+  const from = first(mp, 1) >>> 0, id = first(mp, 6) >>> 0;
+  if (!id) return;
+
+  // Our own message coming back = the broker received it
+  if (state.myIds.has(id)) {
+    const e = state.messages.find((x) => x.id === id);
+    if (e && e.lines.mqtt?.kind !== 'ok') setLine(e, 'mqtt', 'ok', '✅ MQTT: broker echoed it back (published)');
+    return;
+  }
+  if (state.seenIds.has(id)) return;
+
+  let dataBytes = first(mp, 4);
+  if (!dataBytes && first(mp, 5)) {
+    if ((first(mp, 3) ?? 0) !== m.channelHash) return; // other channel/key
+    dataBytes = await aesCtr(first(mp, 5), id, from);
+  }
+  if (!dataBytes) return;
+  let data;
+  try { data = pbDecode(dataBytes); } catch { return log(`MQTT: could not decrypt ${hexId(id)} (wrong PSK?)`); }
+  if ((first(data, 1) ?? 0) !== PORT.TEXT) return;
+
+  state.seenIds.add(id);
+  addMessage({ dir: 'in', who: nodeLabel(from), via: `MQTT · ${m.channelName} · gw ${text(first(env, 3))}`, body: text(first(data, 2)) });
+}
+
+async function publishMqtt(msgText, id, entry) {
+  const m = state.mqtt;
+  try {
+    const data = new PbWriter().uint(1, PORT.TEXT).bytes(2, new TextEncoder().encode(msgText)).done();
+    const encrypted = await aesCtr(data, id, m.nodeNum);
+    const packet = new PbWriter()
+      .fixed32(1, m.nodeNum)       // from
+      .fixed32(2, BROADCAST)       // to
+      .uint(3, m.channelHash)      // channel = XOR hash
+      .bytes(5, encrypted)         // encrypted Data
+      .fixed32(6, id)              // id (same as the LoRa copy)
+      .uint(9, 3).uint(15, 3);     // hop_limit / hop_start
+    const envelope = new PbWriter()
+      .msg(1, packet).string(2, m.channelName).string(3, hexId(m.nodeNum)).done();
+    const topic = `${m.topicBase}/${hexId(m.nodeNum)}`;
+    if ($('debugHex').checked) log(`MQTT bytes (${envelope.length}): ${toHex(envelope)}`);
+
+    m.client.publish(topic, envelope, { qos: 0 }, (err) => {
+      if (err) setLine(entry, 'mqtt', 'err', `❌ MQTT publish failed: ${err.message}`);
+      else if (entry.lines.mqtt?.kind === 'wait') setLine(entry, 'mqtt', 'wait', '📤 MQTT: published, waiting for broker echo…');
+    });
+    log(`MQTT: published to ${topic} (packet ${hexId(id)})`);
+  } catch (err) {
+    setLine(entry, 'mqtt', 'err', `❌ MQTT error: ${err.message}`);
+  }
+}
+
+/* ============================================================
+   SEND (radio and/or MQTT)
+   ============================================================ */
+function parseValue(raw) {
+  if (raw === 'true') return true;
+  if (raw === 'false') return false;
+  if (raw !== '' && !isNaN(raw)) return Number(raw);
+  return raw;
+}
+
 function buildMessage() {
+  const variable = $('variable').value;
   const raw = $('value').value.trim();
-  const value = raw !== '' && !isNaN(raw) ? Number(raw) : raw;
   return JSON.stringify({
     node_id: $('nodeId').value.trim().toLowerCase(),
     timestamp: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
-    data_packs: [{ variable: $('variable').value, value }],
+    data_packs: [{ variable, value: variable === 'verification_key' ? raw : parseValue(raw) }],
   });
 }
 
 function updatePreview() {
   const msg = buildMessage();
-  const bytes = new TextEncoder().encode(msg).length;
+  const n = new TextEncoder().encode(msg).length;
   $('preview').textContent = msg;
-  $('byteCount').textContent = bytes;
-  $('byteCount').className = bytes > MAX_PAYLOAD_BYTES ? 'over' : '';
+  $('byteCount').textContent = n;
+  $('byteCount').className = n > MAX_PAYLOAD_BYTES ? 'over' : '';
 }
 
-// Matches how the official apps send a channel text message:
-// to = broadcast, channel = local slot index, want_ack = true.
-// hop_limit is left to the firmware default (same as official apps).
-function buildTextPacket(msgText, channelIndex) {
-  const id = randId();
+function buildRadioPacket(msgText, channelIndex, id) {
   const data = new PbWriter().uint(1, PORT.TEXT).bytes(2, new TextEncoder().encode(msgText));
   const packet = new PbWriter()
-    .fixed32(2, BROADCAST)   // to: everyone
-    .uint(3, channelIndex)   // channel slot on this radio
-    .msg(4, data)            // decoded
-    .fixed32(6, id)          // id
-    .bool(10, true);         // want_ack
-  return { id, bytes: new PbWriter().msg(1, packet).done() };
+    .fixed32(2, BROADCAST).uint(3, channelIndex).msg(4, data).fixed32(6, id).bool(10, true);
+  return new PbWriter().msg(1, packet).done();
 }
 
-// Shared send path for JSON and plain-text tests
 async function sendText(msg, label) {
-  if (!state.ready) return log('Wait until the device shows Ready.');
   if (new TextEncoder().encode(msg).length > MAX_PAYLOAD_BYTES) return log('Message is over 237 bytes.');
+  const useRadio = radioCanSend(), useMqtt = mqttCanSend();
+  if (!useRadio && !useMqtt) return log('Connect the radio or MQTT first.');
 
-  const ch = state.activeChannel;
-  const { id, bytes } = buildTextPacket(msg, ch.index);
-  const entry = addMessage({ dir: 'out', channel: ch.index, body: msg, kind: 'wait',
-                             status: '📤 Sent to radio, waiting for result…' });
-  state.pending.set(id, {
-    kind: 'text', entry,
-    timer: setTimeout(() => {
+  const id = randId();
+  state.myIds.add(id);
+  state.seenIds.add(id);
+  const via = [useRadio && `radio · ${state.activeChannel.name}`, useMqtt && `MQTT · ${state.mqtt.channelName}`]
+    .filter(Boolean).join(' + ');
+  const entry = addMessage({ dir: 'out', id, who: 'You', via, body: msg });
+
+  if (useRadio) {
+    setLine(entry, 'radio', 'wait', '📤 Radio: sent, waiting for result…');
+    state.pending.set(id, {
+      kind: 'text', entry,
+      timer: setTimeout(() => { state.pending.delete(id); setLine(entry, 'radio', 'warn', '⏳ Radio: no result after 60 s'); }, ACK_TIMEOUT_MS),
+    });
+    try {
+      await writeToRadio(buildRadioPacket(msg, state.activeChannel.index, id));
+      log(`${label} sent on radio ${state.activeChannel.name} (packet ${hexId(id)})`);
+    } catch (err) {
+      clearTimeout(state.pending.get(id)?.timer);
       state.pending.delete(id);
-      updateMessage(entry, 'warn', '⏳ No result from radio after 60 s. Delivery unconfirmed.');
-    }, ACK_TIMEOUT_MS),
-  });
+      setLine(entry, 'radio', 'err', `❌ Bluetooth write failed: ${err.message}`);
+    }
+  }
 
-  try {
-    await writeToRadio(bytes);
-    log(`${label} sent on ${ch.name} (index ${ch.index}, packet ${hexId(id)}): ${msg}`);
-  } catch (err) {
-    clearTimeout(state.pending.get(id)?.timer);
-    state.pending.delete(id);
-    updateMessage(entry, 'err', `❌ Bluetooth write failed: ${err.message}`);
+  if (useMqtt) {
+    setLine(entry, 'mqtt', 'wait', '📤 MQTT: publishing…');
+    await publishMqtt(msg, id, entry);
   }
 }
 
@@ -448,7 +626,7 @@ async function sendMessage() {
   if (!$('nodeId').value.trim()) return log('Enter a node ID.');
   if ($('value').value.trim() === '') return log('Enter a value.');
   await sendText(buildMessage(), 'JSON');
-  updatePreview(); // refresh timestamp for next send
+  updatePreview();
 }
 
 async function sendPlain() {
@@ -462,28 +640,33 @@ async function sendPlain() {
    ============================================================ */
 function addMessage(m) {
   m.time = new Date().toLocaleTimeString();
+  m.lines = {};
   state.messages.unshift(m);
+  if (state.messages.length > 200) state.messages.pop();
   renderMessages();
   return m;
 }
-function updateMessage(m, kind, status) { m.kind = kind; m.status = status; renderMessages(); }
+function setLine(entry, key, kind, status) { entry.lines[key] = { kind, status }; renderMessages(); }
 
 function renderMessages() {
   const list = $('messageList');
   list.innerHTML = '';
   if (!state.messages.length) list.innerHTML = '<li class="empty">No messages yet</li>';
   for (const m of state.messages) {
-    const chName = state.channels.get(m.channel)?.name ?? `index ${m.channel}`;
     const li = document.createElement('li');
     li.className = m.dir;
-    const who = m.dir === 'out' ? 'You' : nodeLabel(m.from);
-    li.innerHTML = `<div class="meta"></div><div class="body"></div>${m.status ? '<div class="status"></div>' : ''}`;
-    li.querySelector('.meta').textContent = `${m.time} · ${who} · ${chName}`;
-    li.querySelector('.body').textContent = m.body;
-    if (m.status) {
-      const s = li.querySelector('.status');
-      s.textContent = m.status;
-      s.className = `status ${m.kind || ''}`;
+    const meta = document.createElement('div');
+    meta.className = 'meta';
+    meta.textContent = `${m.time} · ${m.who} · ${m.via}`;
+    const body = document.createElement('div');
+    body.className = 'body';
+    body.textContent = m.body;
+    li.append(meta, body);
+    for (const line of Object.values(m.lines)) {
+      const s = document.createElement('div');
+      s.className = `status ${line.kind}`;
+      s.textContent = line.status;
+      li.appendChild(s);
     }
     list.appendChild(li);
   }
@@ -497,6 +680,14 @@ $('disconnectBtn').onclick = disconnect;
 $('addChannelBtn').onclick = addChannelToDevice;
 $('sendBtn').onclick = sendMessage;
 $('plainBtn').onclick = sendPlain;
+$('mqttEnable').onchange = toggleMqttUi;
+$('mqttConnectBtn').onclick = mqttConnect;
+$('mqttDisconnectBtn').onclick = mqttDisconnect;
+$('mqttForgetBtn').onclick = () => {
+  for (const id of MQTT_FIELDS) localStorage.removeItem(`mqtt_${id}`);
+  $('mqttPsk').value = '';
+  log('Saved MQTT settings cleared from this browser.');
+};
 ['nodeId', 'variable', 'value'].forEach((id) => {
   $(id).addEventListener('input', updatePreview);
   $(id).addEventListener('change', updatePreview);
@@ -504,4 +695,7 @@ $('plainBtn').onclick = sendPlain;
 $('nodeId').value = localStorage.getItem('nodeId') || '';
 $('nodeId').addEventListener('change', () => localStorage.setItem('nodeId', $('nodeId').value.trim()));
 
+loadMqttSettings();
+setRadioStatus('off');
+setMqttStatus('off');
 updatePreview();

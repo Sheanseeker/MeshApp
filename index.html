@@ -5,11 +5,17 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Mesh BLE Messenger</title>
   <link rel="stylesheet" href="styles.css" />
+  <!-- MQTT over WebSockets (only used when the MQTT option is enabled) -->
+  <script src="https://unpkg.com/mqtt@5/dist/mqtt.min.js" defer></script>
+  <script src="app.js" defer></script>
 </head>
 <body>
   <header>
     <h1>Mesh BLE Messenger</h1>
-    <span id="statusBadge" class="badge disconnected">Disconnected</span>
+    <div class="badges">
+      <span id="statusBadge" class="badge disconnected">Radio: off</span>
+      <span id="mqttBadge" class="badge off hidden">MQTT: off</span>
+    </div>
   </header>
 
   <main>
@@ -42,10 +48,43 @@
           <input id="newChIndex" type="number" min="1" max="7" value="1" />
         </label>
         <label>PSK (Base64)
-          <input id="newChPsk" placeholder="Paste the channel PSK from the class spec" />
+          <input id="newChPsk" type="password" placeholder="Paste the channel PSK" />
         </label>
         <button id="addChannelBtn" disabled>Save Channel to Device</button>
       </details>
+    </section>
+
+    <!-- MQTT (OPTIONAL) -->
+    <section class="card">
+      <div class="row between">
+        <h2>MQTT (Optional)</h2>
+        <label class="check toggle"><input type="checkbox" id="mqttEnable" /> Enable</label>
+      </div>
+      <p class="hint">Also publishes each message to the MQTT broker over a secure WebSocket, and shows MQTT messages below. Works with or without the radio connected.</p>
+
+      <div id="mqttSettings" class="hidden">
+        <label>WebSocket Bridge URL (wss://)
+          <input id="brokerUrl" value="wss://nodered.nicktorstenson.com/sensor-api/ws-mqtt" />
+        </label>
+        <div class="row">
+          <label class="grow">Username <input id="mqttUser" value="meshdev" /></label>
+          <label class="grow">Password <input id="mqttPass" type="password" value="large4cats" /></label>
+        </div>
+        <div class="row">
+          <label class="grow">Root topic <input id="rootTopic" value="msh/US" /></label>
+          <label class="grow">Channel name <input id="mqttChannel" value="SENG3240" /></label>
+        </div>
+        <label>Channel PSK (Base64)
+          <input id="mqttPsk" type="password" placeholder="Paste the class PSK (saved only in this browser)" />
+        </label>
+        <label class="check"><input type="checkbox" id="mqttRemember" checked /> Remember MQTT settings in this browser</label>
+        <div class="row">
+          <button id="mqttConnectBtn">Connect MQTT</button>
+          <button id="mqttDisconnectBtn" class="secondary" disabled>Disconnect MQTT</button>
+          <button id="mqttForgetBtn" class="secondary">Forget saved settings</button>
+        </div>
+        <p class="hint">MQTT node: <strong id="mqttNode">—</strong> (uses your radio's ID when connected)</p>
+      </div>
     </section>
 
     <!-- STEP 3: FORMAT + SEND -->
@@ -65,23 +104,24 @@
           <option>is_at_school</option>
         </select>
       </label>
-      <label>Value
+      <label>Value <span class="hint">(numbers, true/false, or text)</span>
         <input id="value" placeholder="21.5" />
       </label>
 
       <h3>Preview</h3>
       <pre id="preview">{}</pre>
       <p class="hint"><span id="byteCount">0</span> / 237 bytes</p>
+      <p class="hint">Sends to: <strong id="sendTargets">nothing connected</strong></p>
 
       <button id="sendBtn" disabled>Send to Channel</button>
     </section>
 
-    <!-- DIAGNOSTICS -->
+    <!-- PLAIN TEXT TEST -->
     <section class="card">
       <h2>Test: Plain Text Send</h2>
-      <p class="hint">Send the exact same text you sent from the Android app. If this arrives but the JSON doesn't, the problem is the message content, not Bluetooth.</p>
+      <p class="hint">Quick check that messages get through, without the JSON format.</p>
       <div class="row">
-        <input id="plainText" value="test from browser" maxlength="200" />
+        <input id="plainText" class="grow" value="test from browser" maxlength="200" />
         <button id="plainBtn" disabled>Send Plain Text</button>
       </div>
       <label class="check"><input type="checkbox" id="debugHex" /> Show raw packet bytes in the log</label>
@@ -99,7 +139,5 @@
       <pre id="log"></pre>
     </section>
   </main>
-
-  <script src="app.js"></script>
 </body>
 </html>

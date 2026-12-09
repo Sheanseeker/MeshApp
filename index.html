@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Mesh BLE Messenger</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header>
+    <h1>Mesh BLE Messenger</h1>
+    <span id="statusBadge" class="badge disconnected">Disconnected</span>
+  </header>
+
+  <main>
+    <!-- STEP 1: CONNECT -->
+    <section class="card">
+      <h2>1. Connect to Device</h2>
+      <p class="hint">Chrome or Edge on Windows/Android. Disconnect the phone app first. Wait for <strong>Ready</strong>.</p>
+      <div class="row">
+        <button id="connectBtn">Connect</button>
+        <button id="disconnectBtn" class="secondary" disabled>Disconnect</button>
+      </div>
+      <p>Device: <strong id="deviceName">—</strong></p>
+      <p>Your node: <strong id="myNode">—</strong></p>
+    </section>
+
+    <!-- STEP 2: CHANNELS -->
+    <section class="card">
+      <h2>2. Channels</h2>
+      <p class="hint">Loaded from your radio. Click one to select it.</p>
+      <ul id="channelList"><li class="empty">Connect to load channels</li></ul>
+      <p>Active channel: <strong id="activeChannel">none</strong></p>
+
+      <details>
+        <summary>Add a channel to the device</summary>
+        <p class="hint">Writes the channel into the radio. Name and PSK must match the class exactly.</p>
+        <label>Channel name (max 11 characters)
+          <input id="newChName" placeholder="SENG3240" maxlength="11" />
+        </label>
+        <label>Slot index (1–7)
+          <input id="newChIndex" type="number" min="1" max="7" value="1" />
+        </label>
+        <label>PSK (Base64)
+          <input id="newChPsk" placeholder="Paste the channel PSK from the class spec" />
+        </label>
+        <button id="addChannelBtn" disabled>Save Channel to Device</button>
+      </details>
+    </section>
+
+    <!-- STEP 3: FORMAT + SEND -->
+    <section class="card">
+      <h2>3. Build &amp; Send Message</h2>
+      <label>Node ID (lowercase name)
+        <input id="nodeId" placeholder="vincent" />
+      </label>
+      <label>Variable
+        <select id="variable">
+          <option>verification_key</option>
+          <option selected>ambient_temperature</option>
+          <option>ambient_humidity</option>
+          <option>soil_humidity</option>
+          <option>door_open</option>
+          <option>light_level</option>
+          <option>is_at_school</option>
+        </select>
+      </label>
+      <label>Value
+        <input id="value" placeholder="21.5" />
+      </label>
+
+      <h3>Preview</h3>
+      <pre id="preview">{}</pre>
+      <p class="hint"><span id="byteCount">0</span> / 237 bytes</p>
+
+      <button id="sendBtn" disabled>Send to Channel</button>
+    </section>
+
+    <!-- DIAGNOSTICS -->
+    <section class="card">
+      <h2>Test: Plain Text Send</h2>
+      <p class="hint">Send the exact same text you sent from the Android app. If this arrives but the JSON doesn't, the problem is the message content, not Bluetooth.</p>
+      <div class="row">
+        <input id="plainText" value="test from browser" maxlength="200" />
+        <button id="plainBtn" disabled>Send Plain Text</button>
+      </div>
+      <label class="check"><input type="checkbox" id="debugHex" /> Show raw packet bytes in the log</label>
+    </section>
+
+    <!-- MESSAGES -->
+    <section class="card">
+      <h2>Messages</h2>
+      <ul id="messageList"><li class="empty">No messages yet</li></ul>
+    </section>
+
+    <!-- LOG -->
+    <section class="card">
+      <h2>Log</h2>
+      <pre id="log"></pre>
+    </section>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>

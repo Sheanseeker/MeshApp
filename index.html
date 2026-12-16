@@ -5,8 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Mesh BLE Messenger</title>
   <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="dashboard.css" />
   <!-- MQTT over WebSockets (only used when the MQTT option is enabled) -->
   <script src="https://unpkg.com/mqtt@5/dist/mqtt.min.js" defer></script>
+  <script src="dashboard.js" defer></script>
   <script src="app.js" defer></script>
 </head>
 <body>
@@ -19,6 +21,9 @@
   </header>
 
   <main>
+    <!-- DASHBOARD (reads the class sensor API) -->
+    <section id="mesh-dashboard"></section>
+
     <!-- STEP 1: CONNECT -->
     <section class="card">
       <h2>1. Connect to Device</h2>
@@ -64,20 +69,20 @@
 
       <div id="mqttSettings" class="hidden">
         <label>WebSocket Bridge URL (wss://)
-          <input id="brokerUrl" value="wss://nodered.nicktorstenson.com/sensor-api/ws-mqtt" />
+          <input id="brokerUrl" type="password" autocomplete="off" placeholder="wss://your-worker.workers.dev/mqtt?token=..." />
         </label>
         <div class="row">
-          <label class="grow">Username <input id="mqttUser" value="" /></label>
-          <label class="grow">Password <input id="mqttPass" type="password" value="" /></label>
+          <label class="grow">Username <input id="mqttUser" placeholder="Enter MQTT username" /></label>
+          <label class="grow">Password <input id="mqttPass" type="password" placeholder="Enter MQTT password" /></label>
         </div>
         <div class="row">
-          <label class="grow">Root topic <input id="rootTopic" value="" /></label>
-          <label class="grow">Channel name <input id="mqttChannel" value="" /></label>
+          <label class="grow">Root topic <input id="rootTopic" value="msh/US" /></label>
+          <label class="grow">Channel name <input id="mqttChannel" value="SENG3240" /></label>
         </div>
         <label>Channel PSK (Base64)
-          <input id="mqttPsk" type="password" placeholder="Paste the class PSK (saved only in this browser)" />
+          <input id="mqttPsk" type="password" placeholder="Paste the class PSK (never saved)" />
         </label>
-        <label class="check"><input type="checkbox" id="mqttRemember" checked /> Remember MQTT settings in this browser</label>
+        <label class="check"><input type="checkbox" id="mqttRemember" /> Remember username, topic and channel in this browser</label>
         <div class="row">
           <button id="mqttConnectBtn">Connect MQTT</button>
           <button id="mqttDisconnectBtn" class="secondary" disabled>Disconnect MQTT</button>
@@ -96,16 +101,21 @@
       <label>Variable
         <select id="variable">
           <option>verification_key</option>
-          <option selected>ambient_temperature</option>
+          <option>ambient_temperature</option>
           <option>ambient_humidity</option>
+          <option>barometric_pressure</option>
           <option>soil_humidity</option>
+          <option>soil_humidity_2</option>
           <option>door_open</option>
           <option>light_level</option>
-          <option>is_at_school</option>
+          <option>temperature</option>
+          <option selected>is_at_school</option>
+          <option>air_quality</option>
+          <option>grade</option>
         </select>
       </label>
       <label>Value <span class="hint">(numbers, true/false, or text)</span>
-        <input id="value" placeholder="21.5" />
+        <input id="value" placeholder="true" />
       </label>
 
       <h3>Preview</h3>

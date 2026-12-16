@@ -1,9 +1,10 @@
 /* ============================================================
-   Mesh BLE Messenger — final version
+   Mesh BLE Messenger
    - Bluetooth: browser -> T1000-E -> LoRa -> SENG3240
    - MQTT (optional checkbox): browser -> wss:// bridge -> broker
    When both are on, one Send goes out both ways with the SAME
-   packet id and node id, so receivers can de-duplicate it.
+   packet id, so receivers can de-duplicate it.
+   The dashboard (dashboard.js) runs separately and only reads the class API.
    ============================================================ */
 'use strict';
 
@@ -29,15 +30,12 @@ const DEFAULT_KEY = [0xd4, 0xf1, 0xbb, 0x3a, 0x20, 0x29, 0x07, 0x59,
 
 /* ---------------- State ---------------- */
 const state = {
-  // Bluetooth
   device: null, toRadio: null, fromRadio: null, fromNum: null,
   ready: false, configId: 0, myNodeNum: null,
   channels: new Map(), nodes: new Map(), activeChannel: null,
   pending: new Map(), pollTimer: null, draining: false,
-  // MQTT
   mqtt: { client: null, connected: false, cryptoKey: null, channelName: '',
           channelHash: 0, nodeNum: 0, topicBase: '' },
-  // Shared
   messages: [], seenIds: new Set(), myIds: new Set(),
 };
 
@@ -89,6 +87,8 @@ const text = (b) => (b ? new TextDecoder().decode(b) : '');
 const randId = () => (crypto.getRandomValues(new Uint32Array(1))[0] || 1);
 const toHex = (u8) => Array.from(u8, (b) => b.toString(16).padStart(2, '0')).join(' ');
 const hexId = (n) => '!' + (n >>> 0).toString(16).padStart(8, '0');
+// Never print the bridge token in the log
+const redact = (url) => url.replace(/([?&]token=)[^&]*/i, '$1••••');
 
 /* ============================================================
    UI HELPERS
@@ -119,8 +119,8 @@ function setMqttStatus(mode) {
                 ready: ['MQTT: connected', 'connected'], error: ['MQTT: error', 'error'] };
   $('mqttBadge').textContent = map[mode][0];
   $('mqttBadge').className = `badge ${map[mode][1]}${$('mqttEnable').checked ? '' : ' hidden'}`;
-  const busy = mode === 'connecting' || mode === 'ready';
-  $('mqttConnectBtn').disabled = busy;
+  const busy = mode === 'connecting' || mode === 'ready' || mode === 'error';
+  $('mqttConnectBtn').disabled = mode === 'connecting' || mode === 'ready';
   $('mqttDisconnectBtn').disabled = !busy;
   updateSendUi();
 }
@@ -293,7 +293,7 @@ function handlePacket(mp) {
   const payload = first(data, 2) || new Uint8Array();
 
   if (port === PORT.TEXT) {
-    if (id && state.seenIds.has(id)) return; // already shown (e.g. arrived via MQTT first)
+    if (id && state.seenIds.has(id)) return;
     if (id) state.seenIds.add(id);
     const chName = state.channels.get(channel)?.name ?? `index ${channel}`;
     addMessage({ dir: 'in', who: nodeLabel(from), via: `radio · ${chName}`, body: text(payload) });
@@ -380,11 +380,9 @@ async function addChannelToDevice() {
 
 /* ============================================================
    MQTT (OPTIONAL)
-   Spec: ServiceEnvelope{ packet: MeshPacket{ from, to, channel=hash,
-         encrypted=AES-CTR(Data), id }, channel_id, gateway_id }
-   Nonce = packet_id (8 bytes LE) + from (4 bytes LE) + 4 zero bytes
    ============================================================ */
-const MQTT_FIELDS = ['brokerUrl', 'mqttUser', 'mqttPass', 'rootTopic', 'mqttChannel', 'mqttPsk'];
+// Only non-secret fields are ever saved. Bridge URL (token), password and PSK are not.
+const MQTT_FIELDS = ['mqttUser', 'rootTopic', 'mqttChannel'];
 
 function expandPsk(b64) {
   let raw;
@@ -416,7 +414,6 @@ async function aesCtr(data, packetId, fromNum) {
   return new Uint8Array(out); // CTR: encrypt == decrypt
 }
 
-// Use the radio's node number when we have it (so LoRa + MQTT copies match)
 function refreshMqttNode() {
   const m = state.mqtt;
   if (state.myNodeNum) m.nodeNum = state.myNodeNum >>> 0;
@@ -432,6 +429,8 @@ function saveMqttSettings() {
   for (const id of MQTT_FIELDS) localStorage.setItem(`mqtt_${id}`, $(id).value);
 }
 function loadMqttSettings() {
+  // Clean up secrets saved by older versions of this app
+  for (const old of ['brokerUrl', 'mqttPass', 'mqttPsk']) localStorage.removeItem(`mqtt_${old}`);
   for (const id of MQTT_FIELDS) {
     const v = localStorage.getItem(`mqtt_${id}`);
     if (v !== null) $(id).value = v;
@@ -452,7 +451,7 @@ function toggleMqttUi() {
 async function mqttConnect() {
   if (typeof mqtt === 'undefined') return log('MQTT library failed to load. Check your internet connection.');
   const url = $('brokerUrl').value.trim();
-  if (!/^wss:\/\//.test(url) && location.protocol === 'https:') return log('On an https:// page the bridge URL must start with wss://');
+  if (!/^wss:\/\//.test(url)) return log('MQTT: the bridge URL must start with wss://');
   const m = state.mqtt;
   try {
     m.channelName = $('mqttChannel').value.trim();
@@ -462,14 +461,15 @@ async function mqttConnect() {
     m.channelHash = channelHash(m.channelName, key);
   } catch (err) { return log(`MQTT: ${err.message}`); }
 
+  if (m.client) m.client.end(true);
   m.topicBase = `${$('rootTopic').value.trim().replace(/\/+$/, '')}/2/e/${m.channelName}`;
   refreshMqttNode();
   saveMqttSettings();
   setMqttStatus('connecting');
-  log(`MQTT: connecting to ${url} as ${hexId(m.nodeNum)}...`);
+  log(`MQTT: connecting to ${redact(url)} as ${hexId(m.nodeNum)}...`);
 
   m.client = mqtt.connect(url, {
-    username: $('mqttUser').value, password: $('mqttPass').value,
+    username: $('mqttUser').value.trim(), password: $('mqttPass').value.trim(),
     clientId: `meshweb_${Math.random().toString(16).slice(2, 10)}`,
     protocolVersion: 4, reconnectPeriod: 5000, connectTimeout: 10000,
   });
@@ -481,9 +481,18 @@ async function mqttConnect() {
     m.client.subscribe(topic, (err) => log(err ? `MQTT subscribe failed: ${err.message}` : `MQTT: subscribed to ${topic}`));
   });
   m.client.on('message', (topic, payload) => onMqttMessage(new Uint8Array(payload)));
-  m.client.on('error', (err) => { log(`MQTT error: ${err.message}`); setMqttStatus('error'); });
-  m.client.on('offline', () => { if (m.connected) log('MQTT: connection lost, retrying...'); m.connected = false; setMqttStatus('connecting'); });
-  m.client.on('close', () => { m.connected = false; updateSendUi(); });
+  m.client.on('error', (err) => {
+    log(`MQTT error: ${err.message}`);
+    setMqttStatus('error');
+    // A login rejection will not fix itself by retrying
+    if (/username|password|authoriz/i.test(err.message)) { m.client?.end(true); }
+  });
+  m.client.on('reconnect', () => log('MQTT: retrying...'));
+  m.client.on('offline', () => { if (m.connected) log('MQTT: connection lost, retrying...'); m.connected = false; updateSendUi(); });
+  m.client.on('close', () => {
+    if (!m.connected) log('MQTT: connection attempt closed (no reply from broker)');
+    m.connected = false; updateSendUi();
+  });
 }
 
 function mqttDisconnect() {
@@ -499,22 +508,24 @@ async function onMqttMessage(buf) {
   const m = state.mqtt;
   let env, mp;
   try { env = pbDecode(buf); mp = pbDecode(first(env, 1) || new Uint8Array()); }
-  catch { return; } // not a Meshtastic envelope
+  catch { return; }
 
   const from = first(mp, 1) >>> 0, id = first(mp, 6) >>> 0;
   if (!id) return;
 
-  // Our own message coming back = the broker received it
   if (state.myIds.has(id)) {
     const e = state.messages.find((x) => x.id === id);
-    if (e && e.lines.mqtt?.kind !== 'ok') setLine(e, 'mqtt', 'ok', '✅ MQTT: broker echoed it back (published)');
+    if (e && e.lines.mqtt?.kind !== 'ok') {
+      setLine(e, 'mqtt', 'ok', '✅ MQTT: broker echoed it back (published)');
+      window.meshDashboardRefresh?.(); // pull the latest readings after a successful send
+    }
     return;
   }
   if (state.seenIds.has(id)) return;
 
   let dataBytes = first(mp, 4);
   if (!dataBytes && first(mp, 5)) {
-    if ((first(mp, 3) ?? 0) !== m.channelHash) return; // other channel/key
+    if ((first(mp, 3) ?? 0) !== m.channelHash) return;
     dataBytes = await aesCtr(first(mp, 5), id, from);
   }
   if (!dataBytes) return;
@@ -532,12 +543,8 @@ async function publishMqtt(msgText, id, entry) {
     const data = new PbWriter().uint(1, PORT.TEXT).bytes(2, new TextEncoder().encode(msgText)).done();
     const encrypted = await aesCtr(data, id, m.nodeNum);
     const packet = new PbWriter()
-      .fixed32(1, m.nodeNum)       // from
-      .fixed32(2, BROADCAST)       // to
-      .uint(3, m.channelHash)      // channel = XOR hash
-      .bytes(5, encrypted)         // encrypted Data
-      .fixed32(6, id)              // id (same as the LoRa copy)
-      .uint(9, 3).uint(15, 3);     // hop_limit / hop_start
+      .fixed32(1, m.nodeNum).fixed32(2, BROADCAST).uint(3, m.channelHash)
+      .bytes(5, encrypted).fixed32(6, id).uint(9, 3).uint(15, 3);
     const envelope = new PbWriter()
       .msg(1, packet).string(2, m.channelName).string(3, hexId(m.nodeNum)).done();
     const topic = `${m.topicBase}/${hexId(m.nodeNum)}`;
@@ -557,8 +564,9 @@ async function publishMqtt(msgText, id, entry) {
    SEND (radio and/or MQTT)
    ============================================================ */
 function parseValue(raw) {
-  if (raw === 'true') return true;
-  if (raw === 'false') return false;
+  const lower = raw.toLowerCase();
+  if (lower === 'true') return true;    // "True", "TRUE" -> true
+  if (lower === 'false') return false;
   if (raw !== '' && !isNaN(raw)) return Number(raw);
   return raw;
 }
@@ -686,6 +694,8 @@ $('mqttDisconnectBtn').onclick = mqttDisconnect;
 $('mqttForgetBtn').onclick = () => {
   for (const id of MQTT_FIELDS) localStorage.removeItem(`mqtt_${id}`);
   $('mqttPsk').value = '';
+  $('mqttPass').value = '';
+  $('brokerUrl').value = '';
   log('Saved MQTT settings cleared from this browser.');
 };
 ['nodeId', 'variable', 'value'].forEach((id) => {

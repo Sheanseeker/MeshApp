@@ -1,0 +1,12 @@
+#mesh-dashboard { background:#1e293b; color:#e2e8f0; border-radius:10px; padding:1rem 1.25rem; min-width:0; }
+#mesh-dashboard .md-head { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:.75rem; }
+#mesh-dashboard h2 { margin:0; }
+#mesh-dashboard .md-refresh { background:#38bdf8; color:#082f49; }
+#mesh-dashboard .md-status, #mesh-dashboard .md-meta { color:#b6c4d6; font-size:.8rem; }
+#mesh-dashboard .md-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,155px),1fr)); gap:.65rem; margin:0; }
+#mesh-dashboard .md-card { background:#0f172a; border:1px solid #334155; border-radius:8px; padding:.75rem; overflow-wrap:anywhere; }
+#mesh-dashboard dt { font-size:.85rem; }
+#mesh-dashboard dd { margin:0; }
+#mesh-dashboard .md-value { font-size:1.15rem; font-weight:650; margin:.25rem 0; }
+#mesh-dashboard .md-missing { color:#b6c4d6; font-size:.95rem; }
+#mesh-dashboard button:focus-visible { outline:2px solid #fff; outline-offset:3px; }
